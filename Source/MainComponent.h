@@ -1,17 +1,23 @@
-
 #pragma once
 #include <JuceHeader.h>
+#include <vector>
+#include <cmath>
+#include <algorithm>
 
-// --- НАШ КЛАСС ДЛЯ ОТРИСОВКИ ВОЛНЫ ---
+// ==============================================================================
+// 1. КЛАСС ВИЗУАЛИЗАЦИИ ВОЛНЫ (Peak + RMS + Timeline + Transients + Snap)
+// ==============================================================================
 class WaveformComponent : public juce::Component
 {
 public:
     std::function<void(float)> onPositionChanged;
 
-    void setBuffer(const juce::AudioBuffer<float>* bufferToDraw)
+    void setBuffer(const juce::AudioBuffer<float>* bufferToDraw, double sampleRate = 44100.0)
     {
         audioBuffer = bufferToDraw;
+        currentSampleRate = (sampleRate > 0.0) ? sampleRate : 44100.0;
         clearSelection();
+        transientPositions.clear();
         repaint();
     }
 
@@ -21,110 +27,214 @@ public:
         repaint();
     }
 
+    void setTransients(const std::vector<float>& newTransients)
+    {
+        transientPositions = newTransients;
+        repaint();
+    }
+
     float getSelectionStart() const { return std::min(selectionStart, selectionEnd); }
     float getSelectionEnd() const { return std::max(selectionStart, selectionEnd); }
     void clearSelection() { selectionStart = 0.0f; selectionEnd = 0.0f; isDragging = false; repaint(); }
 
-    // --- ИЗМЕНЕННАЯ ЛОГИКА МЫШИ ---
     void mouseDown(const juce::MouseEvent& e) override
     {
-        // При нажатии просто запоминаем координаты, но НЕ двигаем красную линию
-        mouseClickStart = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+        float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+        mouseClickStart = snapToTransient(rawPos);
         isDragging = false;
     }
 
     void mouseDrag(const juce::MouseEvent& e) override
     {
-        // Если мышь сдвинулась более чем на 3 пикселя — это перетаскивание (выделение)
         if (e.getDistanceFromDragStart() > 3)
         {
             isDragging = true;
             selectionStart = mouseClickStart;
-            selectionEnd = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+            float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+            selectionEnd = snapToTransient(rawPos);
             repaint();
         }
     }
 
-    void mouseUp(const juce::MouseEvent& e) override
+    void mouseUp(const juce::MouseEvent&) override
     {
-        // Если пользователь отпустил мышь и это НЕ было перетаскиванием (то есть был просто клик)
         if (!isDragging)
         {
-            clearSelection(); // Убираем синее выделение
+            clearSelection();
             if (onPositionChanged)
-                onPositionChanged(mouseClickStart); // Двигаем красную линию
+                onPositionChanged(mouseClickStart);
         }
         repaint();
     }
-    // -----------------------------
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colours::darkgrey.darker());
+        const int width = getWidth();
+        const int height = getHeight();
+        const int rulerHeight = 22;
+        const float waveTop = (float)rulerHeight;
+        const float waveHeight = (float)(height - rulerHeight);
+        const float halfHeight = waveTop + waveHeight / 2.0f;
+
+        // Фон редактора
+        g.fillAll(juce::Colour(0xff1a1d21));
+
+        // Верхняя панель таймлайна
+        g.setColour(juce::Colour(0xff111315));
+        g.fillRect(0, 0, width, rulerHeight);
+        g.setColour(juce::Colours::white.withAlpha(0.15f));
+        g.drawHorizontalLine(rulerHeight, 0.0f, (float)width);
+
+        // Центральная нулевая линия (0 dB)
+        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.drawHorizontalLine((int)halfHeight, 0.0f, (float)width);
 
         if (audioBuffer == nullptr || audioBuffer->getNumSamples() == 0)
+        {
+            g.setColour(juce::Colours::grey);
+            g.setFont(15.0f);
+            g.drawText("Load an audio file (WAV / MP3) to start editing", getLocalBounds(), juce::Justification::centred);
             return;
+        }
 
-        // 1. Рисуем синее выделение
+        const int numSamples = audioBuffer->getNumSamples();
+        const double totalDurationSec = (double)numSamples / currentSampleRate;
+
+        // 1. Отрисовка выделенной области (Синий прямоугольник + длительность)
         if (selectionStart != selectionEnd)
         {
             float minPos = getSelectionStart();
             float maxPos = getSelectionEnd();
-            g.setColour(juce::Colours::steelblue.withAlpha(0.5f));
-            g.fillRect(getWidth() * minPos, 0.0f, getWidth() * (maxPos - minPos), (float)getHeight());
+            float selX = width * minPos;
+            float selW = width * (maxPos - minPos);
+
+            g.setColour(juce::Colours::steelblue.withAlpha(0.4f));
+            g.fillRect(selX, waveTop, selW, waveHeight);
+
+            g.setColour(juce::Colours::lightskyblue.withAlpha(0.8f));
+            g.drawVerticalLine((int)selX, waveTop, (float)height);
+            g.drawVerticalLine((int)(selX + selW), waveTop, (float)height);
+
+            double selSec = (maxPos - minPos) * totalDurationSec;
+            g.setFont(12.0f);
+            g.drawText("Sel: " + juce::String(selSec, 2) + "s", (int)selX + 4, (int)waveTop + 4, 100, 16, juce::Justification::left);
         }
 
-        // 2. Рисуем зеленую волну
-        g.setColour(juce::Colours::mediumspringgreen);
+        // 2. Двухслойная отрисовка волны: Peak (внешний контур) + RMS (плотность звука)
         auto* readPtr = audioBuffer->getReadPointer(0);
-        int numSamples = audioBuffer->getNumSamples();
-        int width = getWidth();
-        float halfHeight = getHeight() / 2.0f;
-
-        int samplesPerPixel = numSamples / width;
-        if (samplesPerPixel < 1) samplesPerPixel = 1;
+        int samplesPerPixel = std::max(1, numSamples / std::max(1, width));
 
         for (int x = 0; x < width; ++x)
         {
             int startIndex = x * samplesPerPixel;
             int endIndex = juce::jmin(startIndex + samplesPerPixel, numSamples);
+
             float minVal = 0.0f;
             float maxVal = 0.0f;
+            double sumSquares = 0.0;
+            int count = endIndex - startIndex;
 
             for (int i = startIndex; i < endIndex; ++i)
             {
                 float sample = readPtr[i];
                 if (sample < minVal) minVal = sample;
                 if (sample > maxVal) maxVal = sample;
+                sumSquares += (double)sample * (double)sample;
             }
 
-            float y1 = halfHeight - (maxVal * halfHeight);
-            float y2 = halfHeight - (minVal * halfHeight);
-            g.drawLine((float)x, y1, (float)x, y2, 1.0f);
+            float rmsVal = (count > 0) ? (float)std::sqrt(sumSquares / count) : 0.0f;
+
+            // Внешний слой (Peak)
+            float yPeakTop = halfHeight - (maxVal * (waveHeight * 0.48f));
+            float yPeakBot = halfHeight - (minVal * (waveHeight * 0.48f));
+            g.setColour(juce::Colour(0xff00b87c));
+            g.drawLine((float)x, yPeakTop, (float)x, yPeakBot, 1.0f);
+
+            // Внутренний слой (RMS энергия)
+            float yRmsTop = halfHeight - (rmsVal * (waveHeight * 0.48f));
+            float yRmsBot = halfHeight + (rmsVal * (waveHeight * 0.48f));
+            g.setColour(juce::Colour(0xff52ffba));
+            g.drawLine((float)x, yRmsTop, (float)x, yRmsBot, 1.0f);
         }
 
-        // 3. Рисуем КРАСНУЮ линию поверх всего остального
+        // 3. Отрисовка найденных транзиентов (битов/атак)
+        if (!transientPositions.empty())
+        {
+            g.setColour(juce::Colours::orange.withAlpha(0.65f));
+            for (float tPos : transientPositions)
+            {
+                float tx = tPos * width;
+                g.drawLine(tx, waveTop, tx, (float)height, 1.0f);
+            }
+        }
+
+        // 4. Отрисовка шкалы времени (Timeline Ruler)
+        g.setColour(juce::Colours::lightgrey);
+        g.setFont(11.0f);
+        int numTicks = std::max(4, width / 90);
+        for (int i = 0; i <= numTicks; ++i)
+        {
+            float ratio = (float)i / (float)numTicks;
+            int tickX = (int)(ratio * width);
+            double timeSec = ratio * totalDurationSec;
+
+            int mins = (int)(timeSec / 60.0);
+            double secs = std::fmod(timeSec, 60.0);
+            juce::String timeStr = juce::String(mins) + ":" + (secs < 10.0 ? "0" : "") + juce::String(secs, 1);
+
+            g.drawVerticalLine(tickX, (float)(rulerHeight - 5), (float)rulerHeight);
+            g.drawText(timeStr, tickX + 3, 2, 55, rulerHeight - 4, juce::Justification::left);
+        }
+
+        // 5. Красная линия курсора воспроизведения (Playhead)
         if (playheadPosition >= 0.0f && playheadPosition <= 1.0f)
         {
             g.setColour(juce::Colours::red);
-            float playheadX = getWidth() * playheadPosition;
-            g.drawLine(playheadX, 0.0f, playheadX, (float)getHeight(), 2.0f);
+            float playheadX = width * playheadPosition;
+            g.drawLine(playheadX, 0.0f, playheadX, (float)height, 2.0f);
+
+            juce::Path triangle;
+            triangle.addTriangle(playheadX - 5.0f, 0.0f, playheadX + 5.0f, 0.0f, playheadX, 8.0f);
+            g.fillPath(triangle);
         }
     }
 
 private:
+    // Примагничивание курсора мыши к ближайшему транзиенту (Snap-to-Beat)
+    float snapToTransient(float rawPos) const
+    {
+        if (transientPositions.empty() || getWidth() <= 0)
+            return rawPos;
+
+        const float snapRadiusNormalized = 7.0f / (float)getWidth(); // 7 пикселей
+        float bestPos = rawPos;
+        float minDiff = snapRadiusNormalized;
+
+        for (float tPos : transientPositions)
+        {
+            float diff = std::abs(rawPos - tPos);
+            if (diff < minDiff)
+            {
+                minDiff = diff;
+                bestPos = tPos;
+            }
+        }
+        return bestPos;
+    }
+
     const juce::AudioBuffer<float>* audioBuffer = nullptr;
+    double currentSampleRate = 44100.0;
     float playheadPosition = 0.0f;
     float selectionStart = 0.0f;
     float selectionEnd = 0.0f;
-
-    // Новые переменные для трекинга мыши
     float mouseClickStart = 0.0f;
     bool isDragging = false;
+    std::vector<float> transientPositions;
 };
 
-// --- ПАТТЕРН КОМАНДА (Undo/Redo) ---
-// Базовый интерфейс для любого эффекта или действия
+// ==============================================================================
+// 2. ПАТТЕРН КОМАНДА (Undo / Redo) И КЛАССЫ АУДИО-ЭФФЕКТОВ
+// ==============================================================================
 class AudioCommand
 {
 public:
@@ -133,7 +243,7 @@ public:
     virtual void undo(juce::AudioBuffer<float>& bufferToEdit) = 0;
 };
 
-// Конкретная команда обрезки массива
+// --- Команда 1: Обрезка (Crop) ---
 class CropCommand : public AudioCommand
 {
 public:
@@ -141,10 +251,8 @@ public:
 
     void execute(juce::AudioBuffer<float>& bufferToEdit) override
     {
-        // 1. Делаем бэкап текущего массива ПЕРЕД изменением
         previousBuffer.makeCopyOf(bufferToEdit);
 
-        // 2. Выполняем математическую обрезку
         int numChannels = bufferToEdit.getNumChannels();
         juce::AudioBuffer<float> tempBuffer(numChannels, numSamplesToKeep);
 
@@ -153,28 +261,23 @@ public:
             const float* inData = bufferToEdit.getReadPointer(channel);
             float* outData = tempBuffer.getWritePointer(channel);
             for (int i = 0; i < numSamplesToKeep; ++i)
-            {
                 outData[i] = inData[startSample + i];
-            }
         }
-
-        // 3. Заменяем оригинальный массив на обрезанный
         bufferToEdit.makeCopyOf(tempBuffer);
     }
 
     void undo(juce::AudioBuffer<float>& bufferToEdit) override
     {
-        // При отмене просто возвращаем сохраненную старую копию массива
         bufferToEdit.makeCopyOf(previousBuffer);
     }
 
 private:
     int startSample;
     int numSamplesToKeep;
-    juce::AudioBuffer<float> previousBuffer; // Хранит состояние массива до обрезки
+    juce::AudioBuffer<float> previousBuffer;
 };
 
-// Конкретная команда применения Fade In / Fade Out
+// --- Команда 2: Плавное нарастание / затухание (Fade In / Out) ---
 class FadeCommand : public AudioCommand
 {
 public:
@@ -184,28 +287,17 @@ public:
 
     void execute(juce::AudioBuffer<float>& bufferToEdit) override
     {
-        // 1. Делаем бэкап массива для системы Undo
         previousBuffer.makeCopyOf(bufferToEdit);
-
         if (numSamplesToProcess <= 1) return;
 
-        // 2. МАТЕМАТИЧЕСКАЯ ОБРАБОТКА МАССИВА
         int numChannels = bufferToEdit.getNumChannels();
         for (int channel = 0; channel < numChannels; ++channel)
         {
-            // Получаем сырой указатель на массив (для изменения на месте)
             float* data = bufferToEdit.getWritePointer(channel);
-
             for (int i = 0; i < numSamplesToProcess; ++i)
             {
-                // Вычисляем коэффициент от 0.0 до 1.0
                 float multiplier = (float)i / (float)(numSamplesToProcess - 1);
-
-                // Если это Fade Out, инвертируем коэффициент
-                if (!isFadeIn)
-                    multiplier = 1.0f - multiplier;
-
-                // Умножаем сэмпл на коэффициент
+                if (!isFadeIn) multiplier = 1.0f - multiplier;
                 data[startSample + i] *= multiplier;
             }
         }
@@ -213,7 +305,6 @@ public:
 
     void undo(juce::AudioBuffer<float>& bufferToEdit) override
     {
-        // Возвращаем бэкап
         bufferToEdit.makeCopyOf(previousBuffer);
     }
 
@@ -224,7 +315,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// Конкретная команда применения эквалайзера (Биквадратный фильтр)
+// --- Команда 3: Биквадратный фильтр Баттерворта (Low-Pass / High-Pass) ---
 class FilterCommand : public AudioCommand
 {
 public:
@@ -234,16 +325,16 @@ public:
 
     void execute(juce::AudioBuffer<float>& bufferToEdit) override
     {
-        previousBuffer.makeCopyOf(bufferToEdit); // Бэкап для Undo
+        previousBuffer.makeCopyOf(bufferToEdit);
 
-        // 1. МАТЕМАТИКА: Расчет коэффициентов фильтра Баттерворта
         float w0 = juce::MathConstants<float>::twoPi * cutoff / (float)sr;
         float cosW0 = std::cos(w0);
         float sinW0 = std::sin(w0);
-        float alpha = sinW0 / (2.0f * 0.707f); // Q = 0.707
+        float alpha = sinW0 / (2.0f * 0.707f);
 
         float b0, b1, b2, a0, a1, a2;
-        if (lowPass) {
+        if (lowPass)
+        {
             b0 = (1.0f - cosW0) / 2.0f;
             b1 = 1.0f - cosW0;
             b2 = (1.0f - cosW0) / 2.0f;
@@ -251,7 +342,8 @@ public:
             a1 = -2.0f * cosW0;
             a2 = 1.0f - alpha;
         }
-        else {
+        else
+        {
             b0 = (1.0f + cosW0) / 2.0f;
             b1 = -(1.0f + cosW0);
             b2 = (1.0f + cosW0) / 2.0f;
@@ -260,35 +352,26 @@ public:
             a2 = 1.0f - alpha;
         }
 
-        // Нормализуем коэффициенты
         b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
 
-        // 2. ПРИМЕНЕНИЕ РАЗНОСТНОГО УРАВНЕНИЯ К МАССИВУ
-        int numChannels = bufferToEdit.getNumChannels();
-        for (int ch = 0; ch < numChannels; ++ch)
+        for (int ch = 0; ch < bufferToEdit.getNumChannels(); ++ch)
         {
             float* data = bufferToEdit.getWritePointer(ch);
-
-            // История предыдущих сэмплов для каждого канала
             float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
 
             for (int i = 0; i < bufferToEdit.getNumSamples(); ++i)
             {
-                float x0 = data[i]; // Текущий сэмпл
-
-                // Главная формула цифрового фильтра
+                float x0 = data[i];
                 float y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-
-                // Сдвигаем историю
                 x2 = x1; x1 = x0;
                 y2 = y1; y1 = y0;
-
-                data[i] = y0; // Перезаписываем массив
+                data[i] = y0;
             }
         }
     }
 
-    void undo(juce::AudioBuffer<float>& bufferToEdit) override {
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
         bufferToEdit.makeCopyOf(previousBuffer);
     }
 
@@ -299,7 +382,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда Реверберации (Гребенчатый фильтр Шредера с нуля) ---
+// --- Команда 4: Реверберация (Гребенчатый фильтр Шредера) ---
 class ReverbCommand : public AudioCommand
 {
 public:
@@ -309,93 +392,173 @@ public:
     {
         previousBuffer.makeCopyOf(bufferToEdit);
 
-        // Настройки алгоритма (задержка 50мс и затухание)
-        int delaySamples = (int)(sr * 0.05);
+        int delaySamples = std::max(1, (int)(sr * 0.05));
         float feedback = 0.6f;
         float mix = 0.4f;
 
-        int numChannels = bufferToEdit.getNumChannels();
-        int numSamples = bufferToEdit.getNumSamples();
-
-        for (int ch = 0; ch < numChannels; ++ch)
+        for (int ch = 0; ch < bufferToEdit.getNumChannels(); ++ch)
         {
             float* data = bufferToEdit.getWritePointer(ch);
-
-            // Массив для хранения истории (линия задержки)
             std::vector<float> delayLine(delaySamples, 0.0f);
             int delayIndex = 0;
 
-            for (int i = 0; i < numSamples; ++i)
+            for (int i = 0; i < bufferToEdit.getNumSamples(); ++i)
             {
                 float inSample = data[i];
                 float delayedSample = delayLine[delayIndex];
-
-                // Математика гребенчатого фильтра (Comb Filter)
                 float outSample = inSample + (delayedSample * feedback);
-
-                // Записываем звук обратно в кольцевой буфер задержки
                 delayLine[delayIndex] = outSample;
 
-                delayIndex++;
-                if (delayIndex >= delaySamples) delayIndex = 0; // Зацикливаем
-
-                // Смешиваем чистый сигнал (Dry) и обработанный (Wet)
+                if (++delayIndex >= delaySamples) delayIndex = 0;
                 data[i] = (inSample * (1.0f - mix)) + (outSample * mix);
             }
         }
     }
 
-    void undo(juce::AudioBuffer<float>& bufferToEdit) override {
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
         bufferToEdit.makeCopyOf(previousBuffer);
     }
+
 private:
     double sr;
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Окно для отображения интерфейса FabFilter (VST3) ---
-// --- Окно для отображения интерфейса VST3 ---
+// --- Команда 5 (УНИКАЛЬНАЯ ФИШКА): Mid/Side Удаление вокала с сохранением баса ---
+class VocalRemoverCommand : public AudioCommand
+{
+public:
+    VocalRemoverCommand(double sampleRate) : sr(sampleRate) {}
+
+    void execute(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        previousBuffer.makeCopyOf(bufferToEdit);
+
+        // Для Mid/Side вычитания нужно минимум 2 канала (Стерео)
+        if (bufferToEdit.getNumChannels() < 2)
+            return;
+
+        float* left = bufferToEdit.getWritePointer(0);
+        float* right = bufferToEdit.getWritePointer(1);
+        int numSamples = bufferToEdit.getNumSamples();
+
+        // Коэффициент ФНЧ фильтра кроссовера на 200 Гц (чтобы оставить бас и бочку в центре)
+        float rc = 1.0f / (juce::MathConstants<float>::twoPi * 200.0f);
+        float dt = 1.0f / (float)sr;
+        float alpha = dt / (rc + dt);
+        float lowPassMidState = 0.0f;
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            float L = left[i];
+            float R = right[i];
+
+            float mid = 0.5f * (L + R);  // Центральный канал (вокал + бас)
+            float side = 0.5f * (L - R); // Боковой стерео-канал (инструменты)
+
+            // Выделяем только низкие частоты из центрального канала
+            lowPassMidState += alpha * (mid - lowPassMidState);
+
+            // Собираем сигнал без центрального вокала, но с плотным басом
+            left[i] = juce::jlimit(-1.0f, 1.0f, side + lowPassMidState);
+            right[i] = juce::jlimit(-1.0f, 1.0f, -side + lowPassMidState);
+        }
+    }
+
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        bufferToEdit.makeCopyOf(previousBuffer);
+    }
+
+private:
+    double sr;
+    juce::AudioBuffer<float> previousBuffer;
+};
+
+// --- Команда 6 (УНИКАЛЬНАЯ ФИШКА): Запекание онлайн VST3 плагина в дорожку ---
+class BakeVstCommand : public AudioCommand
+{
+public:
+    BakeVstCommand(juce::AudioPluginInstance* pluginToUse, double sampleRate)
+        : plugin(pluginToUse), sr(sampleRate) {
+    }
+
+    void execute(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        previousBuffer.makeCopyOf(bufferToEdit);
+        if (plugin == nullptr || bufferToEdit.getNumSamples() == 0) return;
+
+        const int blockSize = 512;
+        plugin->prepareToPlay(sr, blockSize);
+        juce::MidiBuffer emptyMidi;
+
+        int totalSamples = bufferToEdit.getNumSamples();
+        int numChannels = bufferToEdit.getNumChannels();
+
+        for (int offset = 0; offset < totalSamples; offset += blockSize)
+        {
+            int numThisTime = std::min(blockSize, totalSamples - offset);
+            juce::AudioBuffer<float> blockAlias(bufferToEdit.getArrayOfWritePointers(),
+                                                numChannels,
+                                                offset,
+                                                numThisTime);
+            plugin->processBlock(blockAlias, emptyMidi);
+        }
+    }
+
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        bufferToEdit.makeCopyOf(previousBuffer);
+    }
+
+private:
+    juce::AudioPluginInstance* plugin = nullptr;
+    double sr;
+    juce::AudioBuffer<float> previousBuffer;
+};
+
+// ==============================================================================
+// 3. ОКНО VST3 ПЛАГИНА (С нативной рамкой Windows и защитой размеров)
+// ==============================================================================
 class PluginWindow : public juce::DocumentWindow
 {
 public:
     PluginWindow(juce::AudioProcessor* plugin)
-        : DocumentWindow(plugin->getName(), juce::Colours::darkgrey, juce::DocumentWindow::closeButton)
+        : DocumentWindow(plugin != nullptr ? plugin->getName() : "VST3 Effect",
+                         juce::Colours::darkgrey,
+                         juce::DocumentWindow::closeButton | juce::DocumentWindow::minimiseButton)
     {
-        // 1. Критически важно для Windows: говорим ОС нарисовать стандартную рамку с крестиком
         setUsingNativeTitleBar(true);
 
-        if (plugin != nullptr && plugin->hasEditor())
+        if (plugin != nullptr)
         {
-            if (auto* editor = plugin->createEditorIfNeeded())
-            {
-                // 2. На всякий случай задаем базовый размер, если плагин возвращает 0
-                int w = editor->getWidth() == 0 ? 800 : editor->getWidth();
-                int h = editor->getHeight() == 0 ? 600 : editor->getHeight();
-                setSize(w, h);
+            juce::AudioProcessorEditor* editor = plugin->createEditorIfNeeded();
+            if (editor == nullptr)
+                editor = new juce::GenericAudioProcessorEditor(*plugin);
 
-                // Передаем интерфейс в наше окно
-                setContentOwned(editor, true);
-                setResizable(editor->isResizable(), false);
-            }
-        }
-        else
-        {
-            setSize(400, 300); // Резервный размер
+            int w = editor->getWidth() > 0 ? editor->getWidth() : 600;
+            int h = editor->getHeight() > 0 ? editor->getHeight() : 400;
+            editor->setSize(w, h);
+
+            setContentOwned(editor, true);
+            setResizable(editor->isResizable(), false);
+            centreWithSize(getWidth(), getHeight());
         }
 
-        setTopLeftPosition(100, 100);
         setVisible(true);
-
-        // 3. Принудительно выносим окно плагина поверх вашего аудиоредактора!
         toFront(true);
     }
 
-    void closeButtonPressed() override {
-        delete this;
+    void closeButtonPressed() override
+    {
+        setVisible(false); // Прячем окно вместо удаления, чтобы его можно было открыть снова
     }
 };
 
-// --- ГЛАВНЫЙ КЛАСС ПРИЛОЖЕНИЯ ---
+// ==============================================================================
+// 4. ГЛАВНЫЙ КОМПОНЕНТ АУДИОРЕДАКТОРА
+// ==============================================================================
 class MainComponent : public juce::AudioAppComponent, public juce::Timer
 {
 public:
@@ -411,7 +574,9 @@ public:
     void resized() override;
 
 private:
+    void analyzeTransientsAndBPM();
 
+    // Кнопки 1-го ряда (Файл, Плеер, Монтаж, Громкость, Статус)
     juce::TextButton openButton;
     juce::TextButton saveButton;
     juce::TextButton playButton;
@@ -419,37 +584,41 @@ private:
     juce::TextButton stopButton;
     juce::TextButton cropButton;
     juce::TextButton undoButton;
+    juce::Slider volumeSlider;
+    juce::Label statusLabel;
 
+    // Кнопки 2-го ряда (DSP Эффекты, Уникальные фишки, VST3 Хост)
     juce::TextButton fadeInButton;
     juce::TextButton fadeOutButton;
-
     juce::TextButton lowPassButton;
     juce::TextButton highPassButton;
-
-    juce::Slider volumeSlider;
-    juce::Label volumeLabel;
-
     juce::TextButton reverbButton;
+    juce::TextButton vocalCutButton;
+    juce::TextButton detectBpmButton;
     juce::TextButton loadVstButton;
+    juce::TextButton showVstUiButton;
+    juce::TextButton bakeVstButton;
 
-    // --- Переменные для работы с VST3 ---
+    // Хост VST3
     juce::AudioPluginFormatManager pluginFormatManager;
     std::unique_ptr<juce::AudioPluginInstance> vstPlugin;
-    juce::Component::SafePointer<PluginWindow> pluginWindow;
+    std::unique_ptr<PluginWindow> pluginWindow;
 
+    // Данные аудио и синхронизация потоков
+    juce::CriticalSection audioLock;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::AudioFormatManager formatManager;
     juce::AudioBuffer<float> fileBuffer;
 
-    double fileSampleRate = 44100.0; // Запоминаем частоту дискретизации файла
+    double fileSampleRate = 44100.0;
+    double deviceSampleRate = 44100.0;
+    int deviceBlockSize = 512;
 
     std::atomic<int> readPosition{ 0 };
-    bool isPlaying = false;
+    std::atomic<bool> isPlaying{ false };
     std::atomic<float> currentVolume{ 1.0f };
 
     WaveformComponent waveformDisplay;
-
-    // Стек для хранения истории выполненных команд
     std::vector<std::unique_ptr<AudioCommand>> undoStack;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
