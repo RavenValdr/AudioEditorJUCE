@@ -1,0 +1,21 @@
+# Сборки Visual Studio и CMake
+Builds/
+build/
+out/
+.vs/
+
+# Пользовательские настройки IDE
+*.user
+*.suo
+*.ncb
+*.sdf
+*.opensdf
+*.db
+*.opendb
+
+# Скомпилированные бинарники
+*.exe
+*.dll
+*.vst3
+*.lib
+*.pdb
