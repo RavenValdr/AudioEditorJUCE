@@ -517,6 +517,27 @@ MainComponent::MainComponent()
         setAudioChannels(2, 2);
     }
 
+    // Подсказки с горячими клавишами при наведении мыши
+    openButton.setTooltip("Load audio file (Ctrl+O)");
+    saveButton.setTooltip("Export WAV file (Ctrl+S)");
+    playButton.setTooltip("Play / Pause (Space)");
+    pauseButton.setTooltip("Pause (Space)");
+    stopButton.setTooltip("Stop & rewind (Home / Esc)");
+    loopButton.setTooltip("Toggle Loop playback (L)");
+    undoButton.setTooltip("Undo last edit (Ctrl+Z)");
+    vstBypassButton.setTooltip("Toggle VST3 Bypass A/B (B)");
+
+    // Отключаем захват фокуса у кнопок и слайдера, чтобы Space не нажимал последнюю кнопку
+    for (auto* child : getChildren())
+        child->setWantsKeyboardFocus(false);
+
+    setWantsKeyboardFocus(true);
+    juce::MessageManager::callAsync([safeThis = juce::Component::SafePointer<MainComponent>(this)]()
+                                    {
+                                        if (safeThis != nullptr)
+                                            safeThis->grabKeyboardFocus();
+                                    });
+
     setSize(1200, 420);
 }
 
@@ -814,4 +835,68 @@ void MainComponent::timerCallback()
         float currentPosition = (float)readPosition.load() / (float)fileBuffer.getNumSamples();
         waveformDisplay.setPlayheadPosition(currentPosition);
     }
+}
+
+
+bool MainComponent::keyPressed(const juce::KeyPress& key)
+{
+    const auto mods = key.getModifiers();
+    const bool noMods = !mods.isAnyModifierKeyDown();
+    const bool isCmd = mods.isCommandDown() && !mods.isShiftDown() && !mods.isAltDown();
+
+    if (noMods && key == juce::KeyPress::spaceKey)
+    {
+        if (isPlaying.load())
+            pauseButton.triggerClick();
+        else
+            playButton.triggerClick();
+        return true;
+    }
+
+    if (noMods && key == juce::KeyPress::homeKey)
+    {
+        stopButton.triggerClick();
+        return true;
+    }
+
+    if (noMods && key == juce::KeyPress::escapeKey)
+    {
+        if (waveformDisplay.getSelectionEnd() > waveformDisplay.getSelectionStart())
+            waveformDisplay.clearSelection();
+        else
+            stopButton.triggerClick();
+        return true;
+    }
+
+    if (noMods && key.isKeyCode('L'))
+    {
+        loopButton.triggerClick();
+        return true;
+    }
+
+    if (noMods && key.isKeyCode('B'))
+    {
+        vstBypassButton.triggerClick();
+        return true;
+    }
+
+    if (isCmd && key.isKeyCode('Z'))
+    {
+        undoButton.triggerClick();
+        return true;
+    }
+
+    if (isCmd && key.isKeyCode('O'))
+    {
+        openButton.triggerClick();
+        return true;
+    }
+
+    if (isCmd && key.isKeyCode('S'))
+    {
+        saveButton.triggerClick();
+        return true;
+    }
+
+    return false;
 }

@@ -792,6 +792,8 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
+    bool keyPressed(const juce::KeyPress& key) override;
+
 private:
     void analyzeTransientsAndBPM();
 
@@ -847,6 +849,8 @@ private:
 
     WaveformComponent waveformDisplay;
     std::vector<std::unique_ptr<AudioCommand>> undoStack;
+
+    juce::TooltipWindow tooltipWindow{ this, 500 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };
