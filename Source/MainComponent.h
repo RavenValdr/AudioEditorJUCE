@@ -5,12 +5,13 @@
 #include <algorithm>
 
 // ==============================================================================
-// 1. КЛАСС ВИЗУАЛИЗАЦИИ ВОЛНЫ (Peak + RMS + Timeline + Transients + Snap)
+// 1. ВИЗУАЛИЗАЦИЯ ВОЛНЫ (Peak + RMS + Timeline + Transients + Snap)
 // ==============================================================================
 class WaveformComponent : public juce::Component
 {
 public:
     std::function<void(float)> onPositionChanged;
+    std::function<void(float, float)> onSelectionChanged;
 
     void setBuffer(const juce::AudioBuffer<float>* bufferToDraw, double sampleRate = 44100.0)
     {
@@ -35,11 +36,20 @@ public:
 
     float getSelectionStart() const { return std::min(selectionStart, selectionEnd); }
     float getSelectionEnd() const { return std::max(selectionStart, selectionEnd); }
-    void clearSelection() { selectionStart = 0.0f; selectionEnd = 0.0f; isDragging = false; repaint(); }
+
+    void clearSelection()
+    {
+        selectionStart = 0.0f;
+        selectionEnd = 0.0f;
+        isDragging = false;
+        if (onSelectionChanged)
+            onSelectionChanged(0.0f, 0.0f);
+        repaint();
+    }
 
     void mouseDown(const juce::MouseEvent& e) override
     {
-        float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+        float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)std::max(1, getWidth()));
         mouseClickStart = snapToTransient(rawPos);
         isDragging = false;
     }
@@ -50,8 +60,10 @@ public:
         {
             isDragging = true;
             selectionStart = mouseClickStart;
-            float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)getWidth());
+            float rawPos = juce::jlimit(0.0f, 1.0f, (float)e.x / (float)std::max(1, getWidth()));
             selectionEnd = snapToTransient(rawPos);
+            if (onSelectionChanged)
+                onSelectionChanged(getSelectionStart(), getSelectionEnd());
             repaint();
         }
     }
@@ -76,16 +88,15 @@ public:
         const float waveHeight = (float)(height - rulerHeight);
         const float halfHeight = waveTop + waveHeight / 2.0f;
 
-        // Фон редактора
         g.fillAll(juce::Colour(0xff1a1d21));
 
-        // Верхняя панель таймлайна
+        // Панель шкалы времени
         g.setColour(juce::Colour(0xff111315));
         g.fillRect(0, 0, width, rulerHeight);
         g.setColour(juce::Colours::white.withAlpha(0.15f));
         g.drawHorizontalLine(rulerHeight, 0.0f, (float)width);
 
-        // Центральная нулевая линия (0 dB)
+        // Центральная ось
         g.setColour(juce::Colours::white.withAlpha(0.08f));
         g.drawHorizontalLine((int)halfHeight, 0.0f, (float)width);
 
@@ -93,14 +104,15 @@ public:
         {
             g.setColour(juce::Colours::grey);
             g.setFont(15.0f);
-            g.drawText("Load an audio file (WAV / MP3) to start editing", getLocalBounds(), juce::Justification::centred);
+            g.drawText("Load an audio file (WAV / MP3 / FLAC / AIFF) to start editing",
+                       getLocalBounds(), juce::Justification::centred);
             return;
         }
 
         const int numSamples = audioBuffer->getNumSamples();
         const double totalDurationSec = (double)numSamples / currentSampleRate;
 
-        // 1. Отрисовка выделенной области (Синий прямоугольник + длительность)
+        // 1. Синее выделение и длительность фрагмента
         if (selectionStart != selectionEnd)
         {
             float minPos = getSelectionStart();
@@ -117,10 +129,11 @@ public:
 
             double selSec = (maxPos - minPos) * totalDurationSec;
             g.setFont(12.0f);
-            g.drawText("Sel: " + juce::String(selSec, 2) + "s", (int)selX + 4, (int)waveTop + 4, 100, 16, juce::Justification::left);
+            g.drawText("Sel: " + juce::String(selSec, 2) + "s",
+                       (int)selX + 4, (int)waveTop + 4, 110, 16, juce::Justification::left);
         }
 
-        // 2. Двухслойная отрисовка волны: Peak (внешний контур) + RMS (плотность звука)
+        // 2. Двухслойная волна (Peak + RMS)
         auto* readPtr = audioBuffer->getReadPointer(0);
         int samplesPerPixel = std::max(1, numSamples / std::max(1, width));
 
@@ -144,20 +157,18 @@ public:
 
             float rmsVal = (count > 0) ? (float)std::sqrt(sumSquares / count) : 0.0f;
 
-            // Внешний слой (Peak)
             float yPeakTop = halfHeight - (maxVal * (waveHeight * 0.48f));
             float yPeakBot = halfHeight - (minVal * (waveHeight * 0.48f));
             g.setColour(juce::Colour(0xff00b87c));
             g.drawLine((float)x, yPeakTop, (float)x, yPeakBot, 1.0f);
 
-            // Внутренний слой (RMS энергия)
             float yRmsTop = halfHeight - (rmsVal * (waveHeight * 0.48f));
             float yRmsBot = halfHeight + (rmsVal * (waveHeight * 0.48f));
             g.setColour(juce::Colour(0xff52ffba));
             g.drawLine((float)x, yRmsTop, (float)x, yRmsBot, 1.0f);
         }
 
-        // 3. Отрисовка найденных транзиентов (битов/атак)
+        // 3. Маркеры транзиентов (битов)
         if (!transientPositions.empty())
         {
             g.setColour(juce::Colours::orange.withAlpha(0.65f));
@@ -168,7 +179,7 @@ public:
             }
         }
 
-        // 4. Отрисовка шкалы времени (Timeline Ruler)
+        // 4. Шкала времени (Timeline Ruler)
         g.setColour(juce::Colours::lightgrey);
         g.setFont(11.0f);
         int numTicks = std::max(4, width / 90);
@@ -186,7 +197,7 @@ public:
             g.drawText(timeStr, tickX + 3, 2, 55, rulerHeight - 4, juce::Justification::left);
         }
 
-        // 5. Красная линия курсора воспроизведения (Playhead)
+        // 5. Курсор воспроизведения (Playhead)
         if (playheadPosition >= 0.0f && playheadPosition <= 1.0f)
         {
             g.setColour(juce::Colours::red);
@@ -200,13 +211,12 @@ public:
     }
 
 private:
-    // Примагничивание курсора мыши к ближайшему транзиенту (Snap-to-Beat)
     float snapToTransient(float rawPos) const
     {
         if (transientPositions.empty() || getWidth() <= 0)
             return rawPos;
 
-        const float snapRadiusNormalized = 7.0f / (float)getWidth(); // 7 пикселей
+        const float snapRadiusNormalized = 7.0f / (float)getWidth();
         float bestPos = rawPos;
         float minDiff = snapRadiusNormalized;
 
@@ -233,7 +243,7 @@ private:
 };
 
 // ==============================================================================
-// 2. ПАТТЕРН КОМАНДА (Undo / Redo) И КЛАССЫ АУДИО-ЭФФЕКТОВ
+// 2. ПАТТЕРН КОМАНДА (Undo) И КЛАССЫ ОБРАБОТКИ АУДИО
 // ==============================================================================
 class AudioCommand
 {
@@ -277,7 +287,222 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда 2: Плавное нарастание / затухание (Fade In / Out) ---
+// --- Команда 2: Авто-обрезка тишины по краям (Trim Silence) ---
+class TrimSilenceCommand : public AudioCommand
+{
+public:
+    TrimSilenceCommand(double sampleRate, float thresholdDb = -45.0f)
+        : sr(sampleRate), thresholdGain(juce::Decibels::decibelsToGain(thresholdDb)) {
+    }
+
+    bool didTrim() const { return trimmed; }
+
+    void execute(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        previousBuffer.makeCopyOf(bufferToEdit);
+        trimmed = false;
+
+        const int numChannels = bufferToEdit.getNumChannels();
+        const int numSamples = bufferToEdit.getNumSamples();
+        if (numChannels == 0 || numSamples < 32) return;
+
+        int firstLoud = -1;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                if (std::abs(bufferToEdit.getReadPointer(ch)[i]) > thresholdGain)
+                {
+                    firstLoud = i;
+                    break;
+                }
+            }
+            if (firstLoud >= 0) break;
+        }
+
+        if (firstLoud < 0) return; // Весь файл тихий
+
+        int lastLoud = firstLoud;
+        for (int i = numSamples - 1; i >= firstLoud; --i)
+        {
+            bool found = false;
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                if (std::abs(bufferToEdit.getReadPointer(ch)[i]) > thresholdGain)
+                {
+                    lastLoud = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+
+        // Оставляем защитный отступ 5 мс, чтобы не срезать атаку
+        const int padSamples = (int)(sr * 0.005);
+        int trimStart = std::max(0, firstLoud - padSamples);
+        int trimEnd = std::min(numSamples - 1, lastLoud + padSamples);
+        int newLen = trimEnd - trimStart + 1;
+
+        if (newLen >= numSamples || newLen < 16) return;
+
+        juce::AudioBuffer<float> tempBuffer(numChannels, newLen);
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            const float* inData = bufferToEdit.getReadPointer(ch);
+            float* outData = tempBuffer.getWritePointer(ch);
+            for (int i = 0; i < newLen; ++i)
+                outData[i] = inData[trimStart + i];
+        }
+
+        bufferToEdit.makeCopyOf(tempBuffer);
+        trimmed = true;
+    }
+
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        bufferToEdit.makeCopyOf(previousBuffer);
+    }
+
+private:
+    double sr;
+    float thresholdGain;
+    bool trimmed = false;
+    juce::AudioBuffer<float> previousBuffer;
+};
+
+// --- Команда 3: Бесшовный луп (Zero-Crossing + равномощностный кроссфейд sin/cos) ---
+class SeamlessLoopCommand : public AudioCommand
+{
+public:
+    SeamlessLoopCommand(int start, int end, double sampleRate, float crossfadeMs = 80.0f)
+        : startSample(start), endSample(end), sr(sampleRate), fadeMs(crossfadeMs) {
+    }
+
+    bool didSucceed() const { return succeeded; }
+    int getCrossfadeSamples() const { return appliedFadeSamples; }
+
+    void execute(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        previousBuffer.makeCopyOf(bufferToEdit);
+        succeeded = false;
+        appliedFadeSamples = 0;
+
+        const int numChannels = bufferToEdit.getNumChannels();
+        const int totalSamples = bufferToEdit.getNumSamples();
+        if (numChannels == 0 || totalSamples < 64) return;
+
+        int s = juce::jlimit(0, totalSamples - 1, startSample);
+        int e = juce::jlimit(s + 1, totalSamples, endSample);
+        int len = e - s;
+        if (len < 64) return;
+
+        int fadeLen = (int)(sr * (fadeMs * 0.001));
+        fadeLen = juce::jlimit(16, std::max(16, len / 4), fadeLen);
+
+        // Ветка 1: после выделения есть хвост — сохраняем ТОЧНУЮ длину лупа (ритм не сбивается)
+        if (e + fadeLen <= totalSamples)
+        {
+            juce::AudioBuffer<float> loopBuffer(numChannels, len);
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                const float* inData = bufferToEdit.getReadPointer(ch);
+                float* outData = loopBuffer.getWritePointer(ch);
+
+                for (int i = 0; i < fadeLen; ++i)
+                {
+                    float t = (float)i / (float)(fadeLen - 1);
+                    float fadeIn = std::sin(t * juce::MathConstants<float>::halfPi);
+                    float fadeOut = std::cos(t * juce::MathConstants<float>::halfPi);
+
+                    outData[i] = juce::jlimit(-1.0f, 1.0f, inData[s + i] * fadeIn + inData[e + i] * fadeOut);
+                }
+
+                for (int i = fadeLen; i < len; ++i)
+                    outData[i] = inData[s + i];
+            }
+
+            bufferToEdit.makeCopyOf(loopBuffer);
+            appliedFadeSamples = fadeLen;
+            succeeded = true;
+            return;
+        }
+
+        // Ветка 2: выделен край файла (например, готовый SFX/эмбиент) — делаем внутренний нахлёст
+        const float* ch0 = bufferToEdit.getReadPointer(0);
+        int searchRadius = std::min((int)(sr * 0.01), len / 8);
+        s = findNearestRisingZeroCrossing(ch0, totalSamples, s, searchRadius);
+        e = findNearestRisingZeroCrossing(ch0, totalSamples, e, searchRadius);
+        len = e - s;
+        if (len < 64) return;
+
+        fadeLen = juce::jlimit(16, std::max(16, len / 4), fadeLen);
+        int newLen = len - fadeLen;
+        if (newLen < 32) return;
+
+        juce::AudioBuffer<float> loopBuffer(numChannels, newLen);
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            const float* inData = bufferToEdit.getReadPointer(ch);
+            float* outData = loopBuffer.getWritePointer(ch);
+
+            for (int i = 0; i < fadeLen; ++i)
+            {
+                float t = (float)i / (float)(fadeLen - 1);
+                float fadeIn = std::sin(t * juce::MathConstants<float>::halfPi);
+                float fadeOut = std::cos(t * juce::MathConstants<float>::halfPi);
+
+                outData[i] = juce::jlimit(-1.0f, 1.0f, inData[s + i] * fadeIn + inData[s + newLen + i] * fadeOut);
+            }
+
+            for (int i = fadeLen; i < newLen; ++i)
+                outData[i] = inData[s + i];
+        }
+
+        bufferToEdit.makeCopyOf(loopBuffer);
+        appliedFadeSamples = fadeLen;
+        succeeded = true;
+    }
+
+    void undo(juce::AudioBuffer<float>& bufferToEdit) override
+    {
+        bufferToEdit.makeCopyOf(previousBuffer);
+    }
+
+private:
+    static int findNearestRisingZeroCrossing(const float* data, int totalSamples, int targetIdx, int radius)
+    {
+        int bestIdx = targetIdx;
+        int bestDist = radius + 1;
+
+        int minIdx = std::max(1, targetIdx - radius);
+        int maxIdx = std::min(totalSamples - 1, targetIdx + radius);
+
+        for (int i = minIdx; i <= maxIdx; ++i)
+        {
+            if (data[i - 1] <= 0.0f && data[i] >= 0.0f)
+            {
+                int dist = std::abs(i - targetIdx);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestIdx = i;
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    int startSample;
+    int endSample;
+    double sr;
+    float fadeMs;
+    bool succeeded = false;
+    int appliedFadeSamples = 0;
+    juce::AudioBuffer<float> previousBuffer;
+};
+
+// --- Команда 4: Плавное нарастание / затухание (Fade In / Out) ---
 class FadeCommand : public AudioCommand
 {
 public:
@@ -315,7 +540,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда 3: Биквадратный фильтр Баттерворта (Low-Pass / High-Pass) ---
+// --- Команда 5: Биквадратный фильтр Баттерворта (Low-Pass / High-Pass) ---
 class FilterCommand : public AudioCommand
 {
 public:
@@ -382,7 +607,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда 4: Реверберация (Гребенчатый фильтр Шредера) ---
+// --- Команда 6: Реверберация (Гребенчатый фильтр Шредера) ---
 class ReverbCommand : public AudioCommand
 {
 public:
@@ -425,7 +650,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда 5 (УНИКАЛЬНАЯ ФИШКА): Mid/Side Удаление вокала с сохранением баса ---
+// --- Команда 7: Mid/Side Удаление вокала с сохранением баса (< 200 Гц) ---
 class VocalRemoverCommand : public AudioCommand
 {
 public:
@@ -434,16 +659,12 @@ public:
     void execute(juce::AudioBuffer<float>& bufferToEdit) override
     {
         previousBuffer.makeCopyOf(bufferToEdit);
-
-        // Для Mid/Side вычитания нужно минимум 2 канала (Стерео)
-        if (bufferToEdit.getNumChannels() < 2)
-            return;
+        if (bufferToEdit.getNumChannels() < 2) return;
 
         float* left = bufferToEdit.getWritePointer(0);
         float* right = bufferToEdit.getWritePointer(1);
         int numSamples = bufferToEdit.getNumSamples();
 
-        // Коэффициент ФНЧ фильтра кроссовера на 200 Гц (чтобы оставить бас и бочку в центре)
         float rc = 1.0f / (juce::MathConstants<float>::twoPi * 200.0f);
         float dt = 1.0f / (float)sr;
         float alpha = dt / (rc + dt);
@@ -454,13 +675,11 @@ public:
             float L = left[i];
             float R = right[i];
 
-            float mid = 0.5f * (L + R);  // Центральный канал (вокал + бас)
-            float side = 0.5f * (L - R); // Боковой стерео-канал (инструменты)
+            float mid = 0.5f * (L + R);
+            float side = 0.5f * (L - R);
 
-            // Выделяем только низкие частоты из центрального канала
             lowPassMidState += alpha * (mid - lowPassMidState);
 
-            // Собираем сигнал без центрального вокала, но с плотным басом
             left[i] = juce::jlimit(-1.0f, 1.0f, side + lowPassMidState);
             right[i] = juce::jlimit(-1.0f, 1.0f, -side + lowPassMidState);
         }
@@ -476,7 +695,7 @@ private:
     juce::AudioBuffer<float> previousBuffer;
 };
 
-// --- Команда 6 (УНИКАЛЬНАЯ ФИШКА): Запекание онлайн VST3 плагина в дорожку ---
+// --- Команда 8: Запекание онлайн VST3 плагина в дорожку ---
 class BakeVstCommand : public AudioCommand
 {
 public:
@@ -519,7 +738,7 @@ private:
 };
 
 // ==============================================================================
-// 3. ОКНО VST3 ПЛАГИНА (С нативной рамкой Windows и защитой размеров)
+// 3. ОКНО VST3 ПЛАГИНА
 // ==============================================================================
 class PluginWindow : public juce::DocumentWindow
 {
@@ -552,7 +771,7 @@ public:
 
     void closeButtonPressed() override
     {
-        setVisible(false); // Прячем окно вместо удаления, чтобы его можно было открыть снова
+        setVisible(false);
     }
 };
 
@@ -576,18 +795,21 @@ public:
 private:
     void analyzeTransientsAndBPM();
 
-    // Кнопки 1-го ряда (Файл, Плеер, Монтаж, Громкость, Статус)
+    // Ряд 1: Файл, Транспорт + Loop, Экспресс-монтаж, Громкость, Статус
     juce::TextButton openButton;
     juce::TextButton saveButton;
     juce::TextButton playButton;
     juce::TextButton pauseButton;
     juce::TextButton stopButton;
+    juce::TextButton loopButton;
     juce::TextButton cropButton;
+    juce::TextButton trimSilenceButton;
+    juce::TextButton seamlessLoopButton;
     juce::TextButton undoButton;
     juce::Slider volumeSlider;
     juce::Label statusLabel;
 
-    // Кнопки 2-го ряда (DSP Эффекты, Уникальные фишки, VST3 Хост)
+    // Ряд 2: DSP Эффекты, Анализ, VST3 Хост
     juce::TextButton fadeInButton;
     juce::TextButton fadeOutButton;
     juce::TextButton lowPassButton;
@@ -597,6 +819,7 @@ private:
     juce::TextButton detectBpmButton;
     juce::TextButton loadVstButton;
     juce::TextButton showVstUiButton;
+    juce::TextButton vstBypassButton;
     juce::TextButton bakeVstButton;
 
     // Хост VST3
@@ -604,7 +827,7 @@ private:
     std::unique_ptr<juce::AudioPluginInstance> vstPlugin;
     std::unique_ptr<PluginWindow> pluginWindow;
 
-    // Данные аудио и синхронизация потоков
+    // Аудио-данные и потокобезопасность
     juce::CriticalSection audioLock;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::AudioFormatManager formatManager;
@@ -616,7 +839,11 @@ private:
 
     std::atomic<int> readPosition{ 0 };
     std::atomic<bool> isPlaying{ false };
+    std::atomic<bool> loopEnabled{ false };
+    std::atomic<bool> vstBypassed{ false };
     std::atomic<float> currentVolume{ 1.0f };
+    std::atomic<float> selStartNorm{ 0.0f };
+    std::atomic<float> selEndNorm{ 0.0f };
 
     WaveformComponent waveformDisplay;
     std::vector<std::unique_ptr<AudioCommand>> undoStack;

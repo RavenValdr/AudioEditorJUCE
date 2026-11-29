@@ -11,7 +11,9 @@ MainComponent::MainComponent()
     addAndMakeVisible(&openButton);
     openButton.onClick = [this]()
         {
-            chooser = std::make_unique<juce::FileChooser>("Select an audio file...", juce::File{}, "*.wav;*.mp3;*.flac;*.aiff");
+            chooser = std::make_unique<juce::FileChooser>("Select an audio file...",
+                                                          juce::File{},
+                                                          "*.wav;*.mp3;*.flac;*.aiff");
             auto chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
 
             chooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc)
@@ -32,7 +34,8 @@ MainComponent::MainComponent()
                                              fileSampleRate = reader->sampleRate;
 
                                              waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
-                                             statusLabel.setText("Loaded: " + file.getFileName() + " (" + juce::String((int)fileSampleRate) + " Hz)", juce::dontSendNotification);
+                                             statusLabel.setText("Loaded: " + file.getFileName() + " (" + juce::String((int)fileSampleRate) + " Hz)",
+                                                                 juce::dontSendNotification);
                                          }
                                      }
                                  });
@@ -69,27 +72,61 @@ MainComponent::MainComponent()
                                  });
         };
 
-    // --- 2. ТРАНСПОРТ (PLAY / PAUSE / STOP) ---
+    // --- 2. ТРАНСПОРТ (PLAY / PAUSE / STOP / LOOP) ---
     playButton.setButtonText("Play");
     pauseButton.setButtonText("Pause");
     stopButton.setButtonText("Stop");
+    loopButton.setButtonText("Loop");
+    loopButton.setClickingTogglesState(true);
+    loopButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff2b7a5c));
+
     addAndMakeVisible(&playButton);
     addAndMakeVisible(&pauseButton);
     addAndMakeVisible(&stopButton);
+    addAndMakeVisible(&loopButton);
 
     playButton.onClick = [this]()
         {
-            if (fileBuffer.getNumSamples() > 0)
+            const int total = fileBuffer.getNumSamples();
+            if (total == 0) return;
+
+            if (loopEnabled.load())
             {
-                if (readPosition.load() >= fileBuffer.getNumSamples())
-                    readPosition = 0;
-                isPlaying = true;
+                float sNorm = selStartNorm.load();
+                float eNorm = selEndNorm.load();
+                if (eNorm > sNorm)
+                {
+                    int loopStart = (int)(sNorm * total);
+                    int loopEnd = (int)(eNorm * total);
+                    int pos = readPosition.load();
+                    if (pos < loopStart || pos >= loopEnd)
+                        readPosition.store(loopStart);
+                }
+                else if (readPosition.load() >= total)
+                {
+                    readPosition.store(0);
+                }
             }
+            else if (readPosition.load() >= total)
+            {
+                readPosition.store(0);
+            }
+
+            isPlaying = true;
         };
+
     pauseButton.onClick = [this]() { isPlaying = false; };
     stopButton.onClick = [this]() { isPlaying = false; readPosition = 0; };
 
-    // --- 3. ОБРЕЗКА (CROP) И ОТМЕНА (UNDO) ---
+    loopButton.onClick = [this]()
+        {
+            bool on = loopButton.getToggleState();
+            loopEnabled.store(on);
+            statusLabel.setText(on ? "Loop mode: ON (plays selection or full file)" : "Loop mode: OFF",
+                                juce::dontSendNotification);
+        };
+
+    // --- 3. МОНТАЖ: CROP / TRIM SILENCE / SEAMLESS LOOP / UNDO ---
     cropButton.setButtonText("Crop");
     addAndMakeVisible(&cropButton);
     cropButton.onClick = [this]()
@@ -98,13 +135,14 @@ MainComponent::MainComponent()
             float endPosNormalized = waveformDisplay.getSelectionEnd();
             if (startPosNormalized == endPosNormalized || fileBuffer.getNumSamples() == 0) return;
 
-            const juce::ScopedLock sl(audioLock);
-            isPlaying = false;
-            readPosition = 0;
-
             int totalSamples = fileBuffer.getNumSamples();
             int startSample = (int)(startPosNormalized * totalSamples);
             int numSamplesToKeep = (int)((endPosNormalized - startPosNormalized) * totalSamples);
+            if (numSamplesToKeep < 16) return;
+
+            const juce::ScopedLock sl(audioLock);
+            isPlaying = false;
+            readPosition = 0;
 
             auto command = std::make_unique<CropCommand>(startSample, numSamplesToKeep);
             command->execute(fileBuffer);
@@ -112,6 +150,79 @@ MainComponent::MainComponent()
 
             waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
             statusLabel.setText("Cropped to selection", juce::dontSendNotification);
+        };
+
+    trimSilenceButton.setButtonText("Trim Silence");
+    addAndMakeVisible(&trimSilenceButton);
+    trimSilenceButton.onClick = [this]()
+        {
+            if (fileBuffer.getNumSamples() == 0) return;
+
+            const juce::ScopedLock sl(audioLock);
+            isPlaying = false;
+            readPosition = 0;
+
+            int oldSamples = fileBuffer.getNumSamples();
+            auto command = std::make_unique<TrimSilenceCommand>(fileSampleRate, -45.0f);
+            command->execute(fileBuffer);
+
+            if (command->didTrim())
+            {
+                double removedSec = (double)(oldSamples - fileBuffer.getNumSamples()) / fileSampleRate;
+                undoStack.push_back(std::move(command));
+                waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
+                statusLabel.setText("Trimmed " + juce::String(removedSec, 2) + "s of edge silence",
+                                    juce::dontSendNotification);
+            }
+            else
+            {
+                statusLabel.setText("No edge silence below -45 dB found", juce::dontSendNotification);
+            }
+        };
+
+    seamlessLoopButton.setButtonText("Seamless Loop");
+    addAndMakeVisible(&seamlessLoopButton);
+    seamlessLoopButton.onClick = [this]()
+        {
+            if (fileBuffer.getNumSamples() < 64) return;
+
+            int totalSamples = fileBuffer.getNumSamples();
+            int startSample = 0;
+            int endSample = totalSamples;
+
+            float startPosNormalized = waveformDisplay.getSelectionStart();
+            float endPosNormalized = waveformDisplay.getSelectionEnd();
+            if (endPosNormalized > startPosNormalized)
+            {
+                startSample = (int)(startPosNormalized * totalSamples);
+                endSample = (int)(endPosNormalized * totalSamples);
+            }
+
+            const bool keepPlayingLoop = isPlaying.load() && loopEnabled.load();
+
+            const juce::ScopedLock sl(audioLock);
+            isPlaying = false;
+            readPosition = 0;
+
+            auto command = std::make_unique<SeamlessLoopCommand>(startSample, endSample, fileSampleRate, 80.0f);
+            command->execute(fileBuffer);
+
+            if (command->didSucceed())
+            {
+                int fadeMs = (int)std::round((double)command->getCrossfadeSamples() * 1000.0 / fileSampleRate);
+                undoStack.push_back(std::move(command));
+                waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
+
+                if (keepPlayingLoop)
+                    isPlaying = true;
+
+                statusLabel.setText("Seamless Loop ready (Zero-Cross + " + juce::String(fadeMs) + "ms X-Fade)",
+                                    juce::dontSendNotification);
+            }
+            else
+            {
+                statusLabel.setText("Selection too short for Seamless Loop", juce::dontSendNotification);
+            }
         };
 
     undoButton.setButtonText("Undo");
@@ -128,11 +239,12 @@ MainComponent::MainComponent()
                 undoStack.pop_back();
 
                 waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
-                statusLabel.setText("Undo applied (" + juce::String(undoStack.size()) + " steps left)", juce::dontSendNotification);
+                statusLabel.setText("Undo applied (" + juce::String(undoStack.size()) + " steps left)",
+                                    juce::dontSendNotification);
             }
         };
 
-    // --- 4. ПОЛЗУНОК ГРОМКОСТИ И ИНФО-ПАНЕЛЬ ---
+    // --- 4. ГРОМКОСТЬ И СТАТУС-БАР ---
     volumeSlider.setRange(0.0, 1.0);
     volumeSlider.setValue(1.0);
     volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
@@ -143,7 +255,7 @@ MainComponent::MainComponent()
     statusLabel.setColour(juce::Label::textColourId, juce::Colours::lightgreen);
     addAndMakeVisible(&statusLabel);
 
-    // --- 5. ВОЛНА И ПЕРЕМОТКА ---
+    // --- 5. ВОЛНА: ПЕРЕМОТКА И СИНХРОНИЗАЦИЯ ВЫДЕЛЕНИЯ ---
     addAndMakeVisible(&waveformDisplay);
     waveformDisplay.onPositionChanged = [this](float newPosition)
         {
@@ -152,6 +264,11 @@ MainComponent::MainComponent()
                 int newSampleIndex = (int)(newPosition * fileBuffer.getNumSamples());
                 readPosition.store(newSampleIndex);
             }
+        };
+    waveformDisplay.onSelectionChanged = [this](float startNorm, float endNorm)
+        {
+            selStartNorm.store(startNorm);
+            selEndNorm.store(endNorm);
         };
 
     // --- 6. FADE IN / FADE OUT ---
@@ -190,7 +307,7 @@ MainComponent::MainComponent()
     fadeInButton.onClick = [applyFade]() { applyFade(true); };
     fadeOutButton.onClick = [applyFade]() { applyFade(false); };
 
-    // --- 7. БИКВАДРАТНЫЕ ФИЛЬТРЫ И РЕВЕРБЕРАЦИЯ ---
+    // --- 7. ФИЛЬТРЫ И РЕВЕРБЕРАЦИЯ ---
     lowPassButton.setButtonText("Low-Pass");
     highPassButton.setButtonText("High-Pass");
     addAndMakeVisible(&lowPassButton);
@@ -208,7 +325,8 @@ MainComponent::MainComponent()
             undoStack.push_back(std::move(command));
 
             waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
-            statusLabel.setText(isLowPass ? "Low-Pass (1 kHz) applied" : "High-Pass (1 kHz) applied", juce::dontSendNotification);
+            statusLabel.setText(isLowPass ? "Low-Pass (1 kHz) applied" : "High-Pass (1 kHz) applied",
+                                juce::dontSendNotification);
         };
 
     lowPassButton.onClick = [applyFilter]() { applyFilter(true); };
@@ -231,7 +349,7 @@ MainComponent::MainComponent()
             statusLabel.setText("Schroeder Reverb applied", juce::dontSendNotification);
         };
 
-    // --- 8. УНИКАЛЬНЫЕ ФИШКИ: VOCAL CUT (M/S) И ДЕТЕКТОР BPM / ТРАНЗИЕНТОВ ---
+    // --- 8. VOCAL CUT (M/S) И ДЕТЕКТОР BPM / ТРАНЗИЕНТОВ ---
     vocalCutButton.setButtonText("Vocal Cut (M/S)");
     addAndMakeVisible(&vocalCutButton);
     vocalCutButton.onClick = [this]()
@@ -257,12 +375,9 @@ MainComponent::MainComponent()
 
     detectBpmButton.setButtonText("Detect BPM");
     addAndMakeVisible(&detectBpmButton);
-    detectBpmButton.onClick = [this]()
-        {
-            analyzeTransientsAndBPM();
-        };
+    detectBpmButton.onClick = [this]() { analyzeTransientsAndBPM(); };
 
-    // --- 9. ХОСТ ПЛАГИНОВ VST3 (ОНЛАЙН + ЗАПЕКАНИЕ В ДОРОЖКУ) ---
+    // --- 9. ХОСТ ПЛАГИНОВ VST3 (LOAD / UI / BYPASS / BAKE) ---
     loadVstButton.setButtonText("Load VST3");
     addAndMakeVisible(&loadVstButton);
     loadVstButton.onClick = [this]()
@@ -318,6 +433,8 @@ MainComponent::MainComponent()
                                          vstPlugin = std::move(newPlugin);
                                          pluginWindow = std::make_unique<PluginWindow>(vstPlugin.get());
 
+                                         vstBypassed.store(false);
+                                         vstBypassButton.setToggleState(false, juce::dontSendNotification);
                                          statusLabel.setText("VST3 Active: " + vstPlugin->getName(), juce::dontSendNotification);
                                      }
                                      else
@@ -347,6 +464,18 @@ MainComponent::MainComponent()
             }
         };
 
+    vstBypassButton.setButtonText("Bypass");
+    vstBypassButton.setClickingTogglesState(true);
+    vstBypassButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xffa65e2e));
+    addAndMakeVisible(&vstBypassButton);
+    vstBypassButton.onClick = [this]()
+        {
+            bool bypassed = vstBypassButton.getToggleState();
+            vstBypassed.store(bypassed);
+            statusLabel.setText(bypassed ? "VST3 Bypassed (Dry A/B)" : "VST3 Active (Wet A/B)",
+                                juce::dontSendNotification);
+        };
+
     bakeVstButton.setButtonText("Bake VST3");
     addAndMakeVisible(&bakeVstButton);
     bakeVstButton.onClick = [this]()
@@ -365,8 +494,14 @@ MainComponent::MainComponent()
             command->execute(fileBuffer);
             undoStack.push_back(std::move(command));
 
+            // Возвращаем плагин на параметры звуковой карты и включаем Bypass, чтобы избежать двойной обработки
+            double liveSr = (deviceSampleRate > 0.0) ? deviceSampleRate : fileSampleRate;
+            vstPlugin->prepareToPlay(liveSr, deviceBlockSize);
+            vstBypassed.store(true);
+            vstBypassButton.setToggleState(true, juce::dontSendNotification);
+
             waveformDisplay.setBuffer(&fileBuffer, fileSampleRate);
-            statusLabel.setText("Baked VST3 (" + vstPlugin->getName() + ") into waveform", juce::dontSendNotification);
+            statusLabel.setText("Baked " + vstPlugin->getName() + " (VST Bypassed)", juce::dontSendNotification);
         };
 
     startTimerHz(30);
@@ -382,7 +517,7 @@ MainComponent::MainComponent()
         setAudioChannels(2, 2);
     }
 
-    setSize(1150, 400);
+    setSize(1200, 420);
 }
 
 MainComponent::~MainComponent()
@@ -402,7 +537,6 @@ void MainComponent::analyzeTransientsAndBPM()
     const int numFrames = numSamples / hopSize;
     if (numFrames < 10) return;
 
-    // 1. Вычисляем энергию каждого фрейма и положительную производную (Energy Flux)
     std::vector<float> flux(numFrames, 0.0f);
     float prevEnergy = 0.0f;
 
@@ -421,11 +555,10 @@ void MainComponent::analyzeTransientsAndBPM()
         prevEnergy = energy;
     }
 
-    // 2. Адаптивный порог для поиска локальных пиков (ударов/транзиентов)
     std::vector<float> transients;
     std::vector<double> onsetTimesSec;
     const int windowRadius = 12;
-    const double minIntervalSec = 0.25; // Защита от двойных срабатываний (макс 240 BPM)
+    const double minIntervalSec = 0.25;
     double lastOnsetSec = -1.0;
 
     for (int f = windowRadius; f < numFrames - windowRadius; ++f)
@@ -451,7 +584,6 @@ void MainComponent::analyzeTransientsAndBPM()
 
     waveformDisplay.setTransients(transients);
 
-    // 3. Вычисляем BPM по медианному интервалу между ударами
     if (onsetTimesSec.size() >= 4)
     {
         std::vector<double> validBpms;
@@ -472,13 +604,14 @@ void MainComponent::analyzeTransientsAndBPM()
             std::sort(validBpms.begin(), validBpms.end());
             double medianBpm = validBpms[validBpms.size() / 2];
             statusLabel.setText("Detected: " + juce::String(medianBpm, 1) + " BPM | "
-                                + juce::String(transients.size()) + " beats (Snap-to-Beat ON)",
+                                + juce::String(transients.size()) + " beats (Snap ON)",
                                 juce::dontSendNotification);
             return;
         }
     }
 
-    statusLabel.setText("Found " + juce::String(transients.size()) + " transients (Snap-to-Beat ON)", juce::dontSendNotification);
+    statusLabel.setText("Found " + juce::String(transients.size()) + " transients (Snap ON)",
+                        juce::dontSendNotification);
 }
 
 //==============================================================================
@@ -496,10 +629,31 @@ void MainComponent::getNextAudioBlock(const juce::AudioSourceChannelInfo& buffer
 {
     bufferToFill.clearActiveBufferRegion();
 
-    // Потокобезопасная попытка захвата лока без блокировки аудиопотока
     const juce::ScopedTryLock stl(audioLock);
     if (!stl.isLocked() || !isPlaying.load() || fileBuffer.getNumSamples() == 0)
         return;
+
+    const int totalSamples = fileBuffer.getNumSamples();
+    const bool looping = loopEnabled.load();
+
+    int regionStart = 0;
+    int regionEnd = totalSamples;
+
+    if (looping)
+    {
+        float sNorm = selStartNorm.load();
+        float eNorm = selEndNorm.load();
+        if (eNorm > sNorm)
+        {
+            int s = juce::jlimit(0, totalSamples - 1, (int)(sNorm * totalSamples));
+            int e = juce::jlimit(s + 1, totalSamples, (int)(eNorm * totalSamples));
+            if (e - s >= 16)
+            {
+                regionStart = s;
+                regionEnd = e;
+            }
+        }
+    }
 
     auto numInputChannels = fileBuffer.getNumChannels();
     auto numOutputChannels = bufferToFill.buffer->getNumChannels();
@@ -510,11 +664,31 @@ void MainComponent::getNextAudioBlock(const juce::AudioSourceChannelInfo& buffer
     while (outputSamplesRemaining > 0)
     {
         int pos = readPosition.load();
-        auto bufferSamplesRemaining = fileBuffer.getNumSamples() - pos;
-        auto samplesThisTime = juce::jmin(outputSamplesRemaining, bufferSamplesRemaining);
+
+        if (looping)
+        {
+            if (pos < regionStart || pos >= regionEnd)
+            {
+                pos = regionStart;
+                readPosition.store(pos);
+            }
+        }
+        else if (pos >= totalSamples)
+        {
+            isPlaying = false;
+            break;
+        }
+
+        int bufferSamplesRemaining = regionEnd - pos;
+        int samplesThisTime = juce::jmin(outputSamplesRemaining, bufferSamplesRemaining);
 
         if (samplesThisTime <= 0)
         {
+            if (looping)
+            {
+                readPosition.store(regionStart);
+                continue;
+            }
             isPlaying = false;
             break;
         }
@@ -535,20 +709,25 @@ void MainComponent::getNextAudioBlock(const juce::AudioSourceChannelInfo& buffer
                 outData[i] *= currentVol;
         }
 
-        // Онлайн-обработка через VST3 плагин в реальном времени
-        if (vstPlugin != nullptr)
-        {
-            juce::AudioBuffer<float> aliasBuffer(bufferToFill.buffer->getArrayOfWritePointers(),
-                                                 numOutputChannels,
-                                                 outputSamplesOffset,
-                                                 samplesThisTime);
-            juce::MidiBuffer emptyMidi;
-            vstPlugin->processBlock(aliasBuffer, emptyMidi);
-        }
-
         outputSamplesRemaining -= samplesThisTime;
         outputSamplesOffset += samplesThisTime;
-        readPosition.fetch_add(samplesThisTime);
+
+        int nextPos = pos + samplesThisTime;
+        if (looping && nextPos >= regionEnd)
+            nextPos = regionStart;
+
+        readPosition.store(nextPos);
+    }
+
+    // Онлайн-обработка VST3 на весь блок сразу (если не включен Bypass)
+    if (vstPlugin != nullptr && !vstBypassed.load())
+    {
+        juce::AudioBuffer<float> aliasBuffer(bufferToFill.buffer->getArrayOfWritePointers(),
+                                             numOutputChannels,
+                                             bufferToFill.startSample,
+                                             bufferToFill.numSamples);
+        juce::MidiBuffer emptyMidi;
+        vstPlugin->processBlock(aliasBuffer, emptyMidi);
     }
 }
 
@@ -567,58 +746,65 @@ void MainComponent::paint(juce::Graphics& g)
 
 void MainComponent::resized()
 {
-    // Верхняя часть — звуковая волна со шкалой времени
     waveformDisplay.setBounds(10, 10, getWidth() - 20, getHeight() - 105);
 
-    // Ряд 1: Файл, Плеер, Монтаж, Громкость и Статус-бар
+    // Ряд 1: Файл, Плеер + Loop, Монтаж, Громкость и Статус-бар
     juce::Rectangle<int> row1(10, getHeight() - 85, getWidth() - 20, 32);
 
-    openButton.setBounds(row1.removeFromLeft(85));
+    openButton.setBounds(row1.removeFromLeft(78));
     row1.removeFromLeft(5);
-    saveButton.setBounds(row1.removeFromLeft(85));
-    row1.removeFromLeft(15);
+    saveButton.setBounds(row1.removeFromLeft(78));
+    row1.removeFromLeft(12);
 
-    playButton.setBounds(row1.removeFromLeft(65));
-    row1.removeFromLeft(5);
-    pauseButton.setBounds(row1.removeFromLeft(65));
-    row1.removeFromLeft(5);
-    stopButton.setBounds(row1.removeFromLeft(65));
-    row1.removeFromLeft(15);
+    playButton.setBounds(row1.removeFromLeft(55));
+    row1.removeFromLeft(4);
+    pauseButton.setBounds(row1.removeFromLeft(58));
+    row1.removeFromLeft(4);
+    stopButton.setBounds(row1.removeFromLeft(55));
+    row1.removeFromLeft(4);
+    loopButton.setBounds(row1.removeFromLeft(58));
+    row1.removeFromLeft(12);
 
-    cropButton.setBounds(row1.removeFromLeft(65));
-    row1.removeFromLeft(5);
-    undoButton.setBounds(row1.removeFromLeft(65));
-    row1.removeFromLeft(15);
+    cropButton.setBounds(row1.removeFromLeft(55));
+    row1.removeFromLeft(4);
+    trimSilenceButton.setBounds(row1.removeFromLeft(92));
+    row1.removeFromLeft(4);
+    seamlessLoopButton.setBounds(row1.removeFromLeft(105));
+    row1.removeFromLeft(4);
+    undoButton.setBounds(row1.removeFromLeft(55));
+    row1.removeFromLeft(12);
 
-    volumeSlider.setBounds(row1.removeFromLeft(130));
-    row1.removeFromLeft(15);
+    volumeSlider.setBounds(row1.removeFromLeft(115));
+    row1.removeFromLeft(12);
     statusLabel.setBounds(row1);
 
-    // Ряд 2: DSP эффекты, Уникальные алгоритмы и управление VST3
+    // Ряд 2: DSP Эффекты, Анализ и Хост VST3
     juce::Rectangle<int> row2(10, getHeight() - 45, getWidth() - 20, 32);
 
-    fadeInButton.setBounds(row2.removeFromLeft(75));
+    fadeInButton.setBounds(row2.removeFromLeft(70));
     row2.removeFromLeft(5);
-    fadeOutButton.setBounds(row2.removeFromLeft(75));
-    row2.removeFromLeft(15);
+    fadeOutButton.setBounds(row2.removeFromLeft(72));
+    row2.removeFromLeft(14);
 
-    lowPassButton.setBounds(row2.removeFromLeft(85));
+    lowPassButton.setBounds(row2.removeFromLeft(78));
     row2.removeFromLeft(5);
-    highPassButton.setBounds(row2.removeFromLeft(85));
+    highPassButton.setBounds(row2.removeFromLeft(80));
     row2.removeFromLeft(5);
-    reverbButton.setBounds(row2.removeFromLeft(75));
-    row2.removeFromLeft(15);
+    reverbButton.setBounds(row2.removeFromLeft(68));
+    row2.removeFromLeft(14);
 
-    vocalCutButton.setBounds(row2.removeFromLeft(115));
+    vocalCutButton.setBounds(row2.removeFromLeft(112));
     row2.removeFromLeft(5);
-    detectBpmButton.setBounds(row2.removeFromLeft(95));
-    row2.removeFromLeft(15);
+    detectBpmButton.setBounds(row2.removeFromLeft(92));
+    row2.removeFromLeft(14);
 
-    loadVstButton.setBounds(row2.removeFromLeft(90));
+    loadVstButton.setBounds(row2.removeFromLeft(84));
     row2.removeFromLeft(5);
-    showVstUiButton.setBounds(row2.removeFromLeft(70));
+    showVstUiButton.setBounds(row2.removeFromLeft(66));
     row2.removeFromLeft(5);
-    bakeVstButton.setBounds(row2.removeFromLeft(85));
+    vstBypassButton.setBounds(row2.removeFromLeft(82));
+    row2.removeFromLeft(5);
+    bakeVstButton.setBounds(row2.removeFromLeft(82));
 }
 
 void MainComponent::timerCallback()
